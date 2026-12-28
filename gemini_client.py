@@ -18,12 +18,18 @@ AI Studio 2026-07-10: 5 RPM, ~250K TPM, 20 RPD):
   requests + 1 merge. Fewer, bigger chunks beat many small ones.
 """
 
+import datetime as dt
+import http.client
 import json
+import math
+import os
+from pathlib import Path
 import re
 import sys
 import time
 import urllib.error
 import urllib.request
+from zoneinfo import ZoneInfo
 
 API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
@@ -111,7 +117,87 @@ _CLIP_RELATIVE_TIMESTAMPS = True
 
 
 class GeminiError(Exception):
-    """Summarization failed after the single allowed retry."""
+    """Video-specific failure. Only these consume a video attempt."""
+
+
+class TemporaryError(GeminiError):
+    """Retry on a later day without consuming a video attempt."""
+
+
+class StopRun(TemporaryError):
+    """A project-wide problem. Stop issuing requests for this run."""
+
+
+class BudgetExceeded(StopRun):
+    """Keep the current video in the queue, even on a partial run."""
+
+
+def quota_day():
+    return dt.datetime.now(ZoneInfo("America/Los_Angeles")).date()
+
+
+class DailyBudget:
+    """One writer (the workflow concurrency group). Charge before sending."""
+
+    def __init__(self, config, path=Path("state/gemini_budget.json")):
+        self.path = path
+        self.day = quota_day()
+        self.limit = config["daily_request_budget"]
+        self.seconds_limit = int(config["daily_video_hours_budget"] * 3600)
+        self.requests = self.seconds = 0
+        self.reserved_requests = self.reserved_seconds = 0
+        self.blocked = False
+        self.pacing = config["request_pacing_seconds"]
+        # Leave time for the workflow's always-run state push (45 min job).
+        self.deadline = time.monotonic() + 40 * 60
+        self.last_request = None
+        self.waited = 0.0
+        self.outages = 0
+        self.tokens = 0
+        self.invalid_offsets = 0
+        if self.path.is_file():
+            saved = json.loads(self.path.read_text(encoding="utf-8"))
+            day = dt.date.fromisoformat(saved["day"])
+            if day > self.day or type(saved["blocked"]) is not bool or any(
+                    type(saved[k]) is not int or saved[k] < 0 for k in
+                    ("requests", "seconds", "reserved_requests", "reserved_seconds")):
+                raise ValueError("invalid Gemini budget state")
+            if day == self.day:
+                self.requests = saved["requests"]
+                self.seconds = saved["seconds"]
+                self.reserved_requests = saved["reserved_requests"]
+                self.reserved_seconds = saved["reserved_seconds"]
+                self.blocked = saved["blocked"]
+
+    def save(self):
+        state = {"day": self.day.isoformat(), "requests": self.requests,
+                 "seconds": self.seconds, "blocked": self.blocked,
+                 "reserved_requests": self.reserved_requests,
+                 "reserved_seconds": self.reserved_seconds}
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def fits(self, requests, seconds):
+        return (not self.blocked
+                and self.requests + self.reserved_requests + requests <= self.limit
+                and self.seconds + self.reserved_seconds + seconds <= self.seconds_limit)
+
+    def charge(self, seconds):
+        if not self.fits(1, seconds):
+            raise BudgetExceeded("daily limit reached")
+        if self.last_request is not None:
+            wait = self.pacing - (time.monotonic() - self.last_request)
+            if wait > 0:
+                time.sleep(wait)
+                self.waited += wait
+        if self.day != quota_day() or time.monotonic() >= self.deadline:
+            raise BudgetExceeded("quota day changed or run time exhausted")
+        self.requests += 1
+        self.seconds += seconds
+        self.save()
+        self.last_request = time.monotonic()
 
 
 def _scrub_key(text, api_key):
@@ -125,17 +211,20 @@ def _scrub_key(text, api_key):
     return text.replace(api_key, "<GEMINI_API_KEY>") if api_key else text
 
 
-def summarize_video(video_id, duration_seconds, config, api_key, debug=False):
+def summarize_video(video_id, duration_seconds, config, api_key, debug=False, *,
+                    budget=None):
     """Summarize one public YouTube video into exactly 3 takes.
 
     Returns [{"t_seconds": int, "text": str}, ...] with video-absolute,
     clamped timestamps. Raises GeminiError (callers count attempts and
     apply the failed_permanent ceiling) or ValueError on a bad video id.
     """
-    if not _VIDEO_ID_RE.match(video_id or ""):
+    if not _VIDEO_ID_RE.fullmatch(video_id or ""):
         raise ValueError("invalid video id: %r" % (video_id,))
+    if type(duration_seconds) is not int or duration_seconds <= 0:
+        raise ValueError("invalid duration")
 
-    pacing = config["request_pacing_seconds"]
+    budget = budget or DailyBudget(config)
     single_max = config["single_request_max_minutes"] * 60
 
     if duration_seconds <= single_max:
@@ -144,31 +233,34 @@ def summarize_video(video_id, duration_seconds, config, api_key, debug=False):
         spans = _chunk_spans(duration_seconds, config["chunk_minutes"] * 60)
 
     candidates = []
-    for i, (start, end) in enumerate(spans):
-        if i:
-            time.sleep(pacing)
+    for start, end in spans:
         # Single-span videos must yield exactly 3 (they skip the merge);
         # chunk spans may yield 1..5 — the merge call narrows them down.
         want = 3 if len(spans) == 1 else None
         takes = _summarize_span(video_id, start, end, len(spans) == 1,
-                                config, api_key, want, debug)
+                                config, api_key, want, debug, budget)
         for take in takes:
+            if not 0 <= take["t_seconds"] < end - start:
+                budget.invalid_offsets += 1
             if _CLIP_RELATIVE_TIMESTAMPS:
                 take["t_seconds"] += start
             candidates.append(take)
 
     if len(spans) == 1:
         final = candidates
+    elif config.get("local_merge"):
+        final = _fallback_pick(candidates)
     else:
-        time.sleep(pacing)
         try:
-            final = _merge_takes(candidates, config, api_key, debug)
+            final = _merge_takes(candidates, config, api_key, debug, budget)
         except GeminiError as err:
             # The chunk requests are the expensive part; a merge outage
             # must not throw their results away (observed live: all four
             # chunks fine, text-only merge repeatedly 503).
             print("::warning::merge failed (%s); using deterministic fallback pick"
                   % _scrub_key(str(err), api_key), file=sys.stderr)
+            if len(candidates) < 3:
+                raise
             final = _fallback_pick(candidates)
 
     for take in final:
@@ -187,7 +279,7 @@ def estimate_request_count(duration_seconds, config):
     if duration_seconds <= single_max:
         return 1
     spans = _chunk_spans(duration_seconds, config["chunk_minutes"] * 60)
-    return len(spans) + 1  # + 1 merge call
+    return len(spans) + (len(spans) > 1 and not config.get("local_merge"))
 
 
 def _chunk_spans(duration, chunk_seconds, min_tail=300):
@@ -207,7 +299,7 @@ def _chunk_spans(duration, chunk_seconds, min_tail=300):
     return spans
 
 
-def _summarize_span(video_id, start, end, whole_video, config, api_key, want, debug):
+def _summarize_span(video_id, start, end, whole_video, config, api_key, want, debug, budget):
     video_part = {
         # The video id was validated against ^[A-Za-z0-9_-]{11}$ above, so
         # this URL is constructed from safe characters only.
@@ -229,14 +321,15 @@ def _summarize_span(video_id, start, end, whole_video, config, api_key, want, de
         "generationConfig": _generation_config(config),
     }
     label = "span %d-%ds" % (start, end)
-    takes = _call_and_parse(config, body, api_key, want, label, debug)
+    takes = _call_and_parse(config, body, api_key, want, label, debug,
+                            budget, end - start)
     if debug:
         print("  debug %s: raw t_seconds (before offset correction) = %s"
               % (label, [t["t_seconds"] for t in takes]))
     return takes
 
 
-def _merge_takes(candidates, config, api_key, debug):
+def _merge_takes(candidates, config, api_key, debug, budget):
     prompt = _MERGE_INSTRUCTION + "\n" + json.dumps({"candidates": candidates})
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
@@ -245,7 +338,8 @@ def _merge_takes(candidates, config, api_key, debug):
     # Three attempts here (vs two everywhere else): the burn guards exist
     # to protect the expensive video requests, and this call costs a few
     # thousand text tokens while its failure would waste 4+ video requests.
-    return _call_and_parse(config, body, api_key, 3, "merge", debug, attempts=3)
+    return _call_and_parse(config, body, api_key, 3, "merge", debug, budget, 0,
+                           attempts=3)
 
 
 def _fallback_pick(candidates):
@@ -275,16 +369,26 @@ def _generation_config(config, media=True):
     return gen
 
 
-def _call_and_parse(config, body, api_key, want, label, debug, attempts=2):
-    """One request with bounded retries (default 2 attempts total — the
-    brief's token-burn guard; only the cheap merge call opts into 3).
-    400s are not retried — a deterministic rejection won't get better."""
+def _call_and_parse(config, body, api_key, want, label, debug, budget, seconds,
+                    attempts=2):
+    """Retry within the budget. Never log provider payloads or credentials."""
     last_err = None
-    for attempt in range(1, attempts + 1):
+    for attempt in range(1 if config.get("no_retries") else attempts):
+        if attempt:
+            if not budget.fits(1, seconds):
+                raise last_err
+            time.sleep(min(120, 30 * 2 ** (attempt - 1)))
+        budget.charge(seconds)
         try:
-            resp = _generate(config["gemini_model"], body, api_key)
+            timeout = min(config.get("request_timeout", 600),
+                          max(1, budget.deadline - time.monotonic()))
+            resp = _generate(config["gemini_model"], body, api_key, timeout=timeout)
+            if not isinstance(resp, dict):
+                raise GeminiError("invalid response envelope")
+            budget.outages = 0
+            usage = resp.get("usageMetadata") or {}
+            budget.tokens += int(usage.get("totalTokenCount") or 0)
             if debug:
-                usage = resp.get("usageMetadata", {})
                 print("  debug %s: promptTokens=%s outputTokens=%s"
                       % (label, usage.get("promptTokenCount"),
                          usage.get("candidatesTokenCount")))
@@ -292,24 +396,24 @@ def _call_and_parse(config, body, api_key, want, label, debug, attempts=2):
             if takes is None:
                 raise GeminiError("schema-invalid response for %s" % label)
             return takes
+        except urllib.error.HTTPError as err:
+            err.close()
+            code = "HTTP %d" % err.code
+            if err.code in (401, 403, 404, 429):
+                budget.blocked = True
+                budget.save()
+                raise StopRun(code) from None
+            if err.code != 408 and not 500 <= err.code < 600:
+                raise GeminiError("%s for %s" % (code, label)) from None
+            last_err = TemporaryError(code)
+        except (OSError, http.client.IncompleteRead, json.JSONDecodeError):
+            last_err = TemporaryError("network or incomplete response")
         except GeminiError as err:
             last_err = err
-        except urllib.error.HTTPError as err:
-            detail = ""
-            try:
-                detail = err.read(300).decode("utf-8", "replace")
-            except OSError:
-                pass
-            if err.code == 400:
-                raise GeminiError("bad request for %s (not retried): %s"
-                                  % (label, detail)) from err
-            last_err = GeminiError("HTTP %d for %s: %s" % (err.code, label, detail))
-        except (urllib.error.URLError, TimeoutError, OSError) as err:
-            last_err = GeminiError("network error for %s: %s" % (label, err))
-        if attempt < attempts:
-            # On 429/503 this doubles as backoff; minimum 30s keeps the
-            # retry itself from contributing to a rate-limit spiral.
-            time.sleep(max(config["request_pacing_seconds"], 30))
+        if isinstance(last_err, TemporaryError):
+            budget.outages += 1
+            if budget.outages >= 2:
+                raise StopRun(str(last_err))
     raise last_err
 
 
@@ -330,16 +434,12 @@ def _generate(model, body, api_key, timeout=600):
 
 def _extract_text(resp, label):
     candidates = resp.get("candidates") or []
-    if not candidates:
-        # Often a safety block; surface why without dumping the response.
-        feedback = resp.get("promptFeedback", {})
-        raise GeminiError("no candidates for %s (promptFeedback: %s)"
-                          % (label, feedback.get("blockReason", "none")))
-    parts = (candidates[0].get("content") or {}).get("parts") or []
-    text = parts[0].get("text") if parts else None
+    try:
+        text = candidates[0]["content"]["parts"][0]["text"]
+    except (IndexError, KeyError, TypeError):
+        raise GeminiError("no candidate text for %s" % label) from None
     if not isinstance(text, str):
-        raise GeminiError("no text part for %s (finishReason: %s)"
-                          % (label, candidates[0].get("finishReason")))
+        raise GeminiError("no text part for %s" % label)
     return text
 
 
@@ -360,6 +460,8 @@ def _validate_takes(text, want):
             return None
         t_raw, text_raw = item.get("t_seconds"), item.get("text")
         if isinstance(t_raw, bool) or not isinstance(t_raw, (int, float)):
+            return None
+        if isinstance(t_raw, float) and not math.isfinite(t_raw):
             return None
         if not isinstance(text_raw, str):
             return None

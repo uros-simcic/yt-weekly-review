@@ -6,10 +6,10 @@ State lifecycle (state/processed.json, keyed by video id):
                       terminal. Once queued, a video stays eligible until
                       processed — budget pressure only ever delays it,
                       across days or weeks, never drops it.
-  pending_retry    -> attempted, failed, attempts < max_attempts_per_video;
-                      NOT terminal, resurfaces as a candidate next run.
+  pending_retry    -> retryable video failure or temporary outage. A retry
+                      date gates both the listing and the ledger paths.
   summarized       -> terminal; takes appended to state/summaries.json.
-  failed_permanent -> terminal; attempts hit max_attempts_per_video.
+  failed_permanent -> terminal after max_attempts_per_video content failures.
   skipped_too_long -> terminal; duration > max_video_hours.
 Only the three terminal statuses stop a video from being reprocessed.
 The lookback window gates only ENTRY into the queue (it defines "new
@@ -24,7 +24,7 @@ import datetime as dt
 import json
 import os
 import sys
-import time
+from itertools import zip_longest
 
 import gemini_client
 import youtube_client as yt
@@ -147,36 +147,41 @@ def classify(video, channel, config, processed, cutoff):
     return None
 
 
-def select_within_budgets(candidates, config):
-    """Oldest-first, stop at the first video that would bust a budget.
+def select_within_budgets(candidates, config, processed, summaries, budget):
+    """Deduplicate both sources. Alternate regular work and old recoveries."""
+    seen = {s["video_id"] for s in summaries}
+    regular, recovery, deferred = [], [], []
+    for video in sorted(candidates, key=lambda v: v["published_at"]):
+        vid = video["video_id"]
+        rec = processed.get(vid, {})
+        if vid in seen or rec.get("status") in TERMINAL_STATUSES:
+            continue
+        seen.add(vid)
+        if rec.get("retry_on") and dt.date.fromisoformat(rec["retry_on"]) > budget.day:
+            deferred.append(video)
+        elif "recovered_attempts" in rec:
+            recovery.append(video)
+        else:
+            regular.append(video)
 
-    Stopping (rather than cherry-picking smaller videos behind the big
-    one) keeps ordering strictly oldest-first, so anything deferred today
-    is automatically first in line tomorrow — the deferral queue costs
-    nothing and nothing can starve.
-
-    Three independent budgets, any of which can stop selection:
-    max_videos_per_run, daily_video_hours_budget (the free-tier 8h/day
-    video cap, charged at full video length per the brief's conservative
-    rule), and daily_request_budget (the scarcer real constraint: 20
-    requests/day observed on the free tier).
-    """
-    candidates = sorted(candidates, key=lambda v: v["published_at"])
+    # Rotate first priority even when only one large video fits in a day.
+    queues = (regular, recovery) if budget.day.toordinal() % 2 else (recovery, regular)
     selected = []
-    budget_hours = 0.0
-    budget_requests = 0
-    for video in candidates:
-        video_hours = video["duration_seconds"] / 3600
-        video_requests = gemini_client.estimate_request_count(
-            video["duration_seconds"], config)
-        if (len(selected) >= config["max_videos_per_run"]
-                or budget_hours + video_hours > config["daily_video_hours_budget"]
-                or budget_requests + video_requests > config["daily_request_budget"]):
-            break
-        selected.append(video)
-        budget_hours += video_hours
-        budget_requests += video_requests
-    return selected, candidates[len(selected):], budget_hours, budget_requests
+    seconds = requests = 0
+    for pair in zip_longest(*queues):
+        for video in pair:
+            if video is None:
+                continue
+            duration = video["duration_seconds"]
+            cost = gemini_client.estimate_request_count(duration, config)
+            if (len(selected) >= config["max_videos_per_run"]
+                    or not budget.fits(requests + cost, seconds + duration)):
+                deferred.append(video)
+                continue
+            selected.append(video)
+            seconds += duration
+            requests += cost
+    return selected, deferred, seconds / 3600, requests
 
 
 def collect_channel(channel, config, processed, cutoff, api_key):
@@ -240,10 +245,9 @@ def queued_from_ledger(processed, seen_ids):
 
 
 def check_config_budgets(config):
-    """Refuse configs where the largest allowed video could never fit the
-    daily budgets: selection is strictly oldest-first and stops at the
-    first video that busts a budget, so an unrunnable video at the head
-    of the queue would stall the whole pipeline forever."""
+    """Every allowed video must fit in a fresh day's budget."""
+    if config["chunk_minutes"] <= 0 or config["single_request_max_minutes"] <= 0:
+        sys.exit("collect.py: chunk and single request durations must be positive")
     worst_requests = gemini_client.estimate_request_count(
         config["max_video_hours"] * 3600, config)
     if worst_requests > config["daily_request_budget"]:
@@ -264,55 +268,54 @@ def check_config_budgets(config):
                  "YYYY-MM-DD date (the day the app starts watching)")
 
 
-def process_selected(selected, channel_by_id, config, processed, summaries, gemini_key):
-    """Summarize each selected video, updating processed/summaries in
-    place. One video's failure never stops the rest (per-video
-    try/except is the brief's isolation rule extended to summarization).
-    Pacing between videos reuses request_pacing_seconds; the last video
-    skips the trailing sleep since nothing follows it.
-    """
-    for i, video in enumerate(selected):
-        if i:
-            time.sleep(config["request_pacing_seconds"])
+def process_selected(selected, config, processed, summaries, gemini_key, budget):
+    """All selected videos are already queued, including any unstarted tail."""
+    for video in selected:
         video_id = video["video_id"]
-        channel_name = channel_by_id[video_id]
-        prior_attempts = processed.get(video_id, {}).get("attempts", 0)
+        record = processed[video_id]
+        duration = video["duration_seconds"]
+        cost = gemini_client.estimate_request_count(duration, config)
+        if not budget.fits(cost, duration):
+            continue
         try:
             takes = gemini_client.summarize_video(
-                video_id, video["duration_seconds"], config, gemini_key)
-        except gemini_client.GeminiError as err:
-            attempts = prior_attempts + 1
-            if attempts >= config["max_attempts_per_video"]:
-                processed[video_id] = {
-                    "status": "failed_permanent", "attempts": attempts,
-                    "channel": channel_name, "title": video["title"],
-                    "duration_seconds": video["duration_seconds"],
-                    "published_at": video["published_at"], "reported": False,
-                }
-                gh_warning("%s failed permanently after %d attempts: %s"
-                          % (video_id, attempts, scrub(str(err))))
-            else:
-                # duration/published_at ride along so queued_from_ledger can
-                # rebuild the retry even after it rolls off the listing.
-                processed[video_id] = {
-                    "status": "pending_retry", "attempts": attempts,
-                    "channel": channel_name, "title": video["title"],
-                    "duration_seconds": video["duration_seconds"],
-                    "published_at": video["published_at"],
-                }
-                print("warning: %s failed (attempt %d/%d), will retry: %s"
-                      % (video_id, attempts, config["max_attempts_per_video"], scrub(str(err))),
-                      file=sys.stderr)
+                video_id, duration, config, gemini_key, budget=budget)
+        except gemini_client.BudgetExceeded:
+            break
+        except gemini_client.TemporaryError as err:
+            failures = record.get("outages", 0) + 1
+            delay = min(7, 2 ** min(failures - 1, 3))
+            retry_on = budget.day + dt.timedelta(days=delay)
+            record.update(status="pending_retry", outages=failures,
+                          retry_on=retry_on.isoformat(), last_error=str(err))
+            gh_warning("%s deferred until %s (%s)" % (video_id, retry_on, err))
+            if isinstance(err, gemini_client.StopRun):
+                break
             continue
-        processed[video_id] = {
-            "status": "summarized", "attempts": prior_attempts + 1,
-            "channel": channel_name, "title": video["title"],
-        }
+        except gemini_client.GeminiError as err:
+            record["attempts"] += 1
+            attempts = record["attempts"] - record.get("recovered_attempts", 0)
+            record["status"] = "pending_retry"
+            record.pop("retry_on", None)
+            record.pop("outages", None)
+            record.pop("last_error", None)
+            if attempts >= config["max_attempts_per_video"]:
+                record["status"] = "failed_permanent"
+                record.setdefault("reported", False)
+            gh_warning("%s %s after %d attempts: %s"
+                       % (video_id, record["status"], attempts, scrub(str(err))))
+            continue
+        record.update(status="summarized", attempts=record["attempts"] + 1)
+        for key in ("retry_on", "outages", "last_error"):
+            record.pop(key, None)
         summaries.append({
-            "video_id": video_id, "channel": channel_name, "title": video["title"],
-            "duration_seconds": video["duration_seconds"],
-            "published_at": video["published_at"], "takes": takes, "sent": False,
+            "video_id": video_id, "channel": record["channel"], "title": video["title"],
+            "duration_seconds": duration, "published_at": video["published_at"],
+            "takes": takes, "sent": False,
         })
+        # A merge may have used its local fallback after a provider failure.
+        if budget.outages >= 2 or budget.blocked:
+            break
 
 
 def run_daily(config, yt_key, gemini_key):
@@ -322,6 +325,7 @@ def run_daily(config, yt_key, gemini_key):
     check_config_budgets(config)
     processed = load_processed()
     summaries = load_summaries()
+    budget = gemini_client.DailyBudget(config)
     now = dt.datetime.now(dt.timezone.utc)
     cutoff = now - dt.timedelta(days=config["lookback_days"])
     print("collect — %s UTC, lookback since %s"
@@ -348,7 +352,7 @@ def run_daily(config, yt_key, gemini_key):
                 }
 
     # Videos that fell off their channel's listing while waiting their
-    # turn come back from the ledger and compete oldest-first as usual.
+    # turn come back from the ledger and compete for the remaining budget.
     restored = queued_from_ledger(processed, {v["video_id"] for v in all_candidates})
     for video in restored:
         channel_by_id[video["video_id"]] = processed[video["video_id"]]["channel"]
@@ -356,7 +360,7 @@ def run_daily(config, yt_key, gemini_key):
 
     try:
         selected, deferred, budget_hours, budget_requests = select_within_budgets(
-            all_candidates, config)
+            all_candidates, config, processed, summaries, budget)
         print("selected %d video(s): %.1fh / %sh video-hours budget, "
               "~%d / %d requests budget, %d deferred"
               % (len(selected), budget_hours, config["daily_video_hours_budget"],
@@ -364,7 +368,7 @@ def run_daily(config, yt_key, gemini_key):
         # Deferral is a promise, not a drop: give every deferred video a
         # ledger record so its eligibility survives the lookback window
         # and the listing rolling over.
-        for video in deferred:
+        for video in selected + deferred:
             if video["video_id"] not in processed:
                 processed[video["video_id"]] = {
                     "status": "queued", "attempts": 0,
@@ -373,7 +377,7 @@ def run_daily(config, yt_key, gemini_key):
                     "duration_seconds": video["duration_seconds"],
                     "published_at": video["published_at"],
                 }
-        process_selected(selected, channel_by_id, config, processed, summaries, gemini_key)
+        process_selected(selected, config, processed, summaries, gemini_key, budget)
     finally:
         save_processed(processed)
         save_summaries(summaries)
@@ -381,8 +385,7 @@ def run_daily(config, yt_key, gemini_key):
 
 def summarize_one(video_id, config):
     """Phase 2 acceptance test: summarize exactly one video and print the
-    takes with code-built timestamp links. No state is read or written, so
-    repeated test runs cost only Gemini requests, never duplicates."""
+    takes with code-built timestamp links. Only the daily budget changes."""
     yt_key = os.environ.get("YT_API_KEY")
     gemini_key = os.environ.get("GEMINI_API_KEY")
     if not yt_key or not gemini_key:
@@ -390,6 +393,7 @@ def summarize_one(video_id, config):
     if not yt.VIDEO_ID_RE.match(video_id):
         sys.exit("collect.py: %r is not a valid video id" % video_id)
 
+    check_config_budgets(config)
     video = yt.fetch_video_details([video_id], yt_key).get(video_id)
     if video is None:
         sys.exit("collect.py: video %s not found or failed validation" % video_id)
@@ -458,7 +462,7 @@ def main():
     all_candidates.extend(restored)
 
     selected, deferred, budget_hours, budget_requests = select_within_budgets(
-        all_candidates, config)
+        all_candidates, config, processed, load_summaries(), gemini_client.DailyBudget(config))
     selected_ids = {v["video_id"] for v in selected}
 
     for channel, candidates, skips in per_channel:
@@ -467,7 +471,7 @@ def main():
             print("  (no uploads in listing window)")
         for video in candidates:
             verdict = ("WOULD SUMMARIZE" if video["video_id"] in selected_ids
-                       else "deferred to next run (budget)")
+                       else "deferred (budget, cooldown or duplicate)")
             print("  [%s]  %s  %s  %s  %s" % (verdict, video["video_id"],
                                               video["published_at"],
                                               fmt_duration(video["duration_seconds"]),
