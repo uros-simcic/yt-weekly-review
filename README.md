@@ -46,9 +46,44 @@ The main knobs in `config.json`:
 | `channels[].min_minutes` | per-channel minimum duration — `4` excludes Shorts, `30` keeps only full podcast episodes |
 | `lookback_days` | how far back the daily run looks; the extra day of overlap means a delayed cron never drops a video. Anything a run couldn't process is queued and carried over — budgets delay videos, never drop them |
 | `max_video_hours` | videos longer than this are skipped and mentioned in the weekly email; `8` matches Gemini's own free-tier cap of 8 hours of YouTube video per day, so anything above it couldn't be processed in a day regardless |
-| `max_videos_per_run`, `daily_video_hours_budget`, `daily_request_budget` | per-run and per-day processing caps; anything over budget is picked up the next day, oldest first |
+| `max_videos_per_run`, `daily_video_hours_budget`, `daily_request_budget` | per-run and per-day processing caps; unprocessed videos remain queued |
 | `chunk_minutes`, `single_request_max_minutes` | long videos are summarized in clipped chunks and merged |
-| `request_pacing_seconds`, `max_attempts_per_video` | rate-limit safety and the retry ceiling |
+| `request_pacing_seconds`, `max_attempts_per_video` | minimum spacing between requests and the ceiling for video-specific failures |
+
+## Outages, budgets and recovery
+
+The collector queues work before making Gemini requests. Timeouts, connection
+failures, HTTP 408 and server errors defer affected videos for 1, 2, 4, then
+7 days at a time. Two consecutive provider errors stop the run. HTTP 429 or
+a project access error (401, 403, 404) pauses requests until the next Pacific
+day. Check credentials and model availability if access errors persist.
+Only video-specific failures use the configured attempt ceiling.
+
+The collector charges each request before sending, including retries, text
+merges and manual single-video tests. Video attempts also charge the length
+of the submitted segment. Keep `state/gemini_budget.json` in the private
+instance alongside the ledger. The budget resets at midnight Pacific time.
+Dry runs only read it. Use one workflow concurrency group and check that
+state was pushed after each run. After an interrupted job or failed push,
+verify remaining quota before resuming because runner files may have been lost.
+
+For historical recoveries, match a terminal HTTP 503 in the collector log
+to a `failed_permanent` video with no entry in `summaries.json`. Set its
+status to `queued` and copy its existing `attempts` to `recovered_attempts`.
+Keep the original fields, including `reported`. The two queues alternate
+priority daily and take turns within each run. A recovered summary goes
+into the normal weekly email once.
+
+Run `python -m unittest -v` offline to exercise the collector using mock responses.
+For a private, manual comparison, `benchmark.py` requires a confirmed free-tier
+project and a same-day reservation in the budget file. Set `reserved_requests`
+to 12 and `reserved_seconds` to four times the combined duration of two
+previously summarized public videos (one short and one with two spans).
+Keep all previous usage. The script accepts their space-separated IDs via
+`SAMPLES` on the first workflow run only. It reverses model order on the
+second round, disables retries, and uses the same local selection for both
+models. Review the private sample logs for quality and check timestamps
+against the source. An in-range timestamp alone does not establish accuracy.
 
 ## Monitoring
 
