@@ -55,6 +55,98 @@ class CollectorTest(unittest.TestCase):
         collect.run_daily(self.config, "yt", "test")
         return collect.load_processed()
 
+    def caption_batch(self):
+        record = dict(video(1), status="pending_retry", reported=True, attempts=2,
+                      channel="Channel", outages=1, retry_on="2026-04-09",
+                      last_error="HTTP 503", recovered_attempts=2)
+        vid = record.pop("video_id")
+        collect.save_processed({vid: record})
+        collect.save_summaries([dict(video(2), sent=True)])
+        return [{"video_id": vid, "takes": [
+            {"text": "Point %d" % t, "t_seconds": t} for t in (0, 40, 599)]}]
+
+    def test_caption_import_preserves_history_and_never_overwrites(self):
+        rows = self.caption_batch()
+        Path("input.json").write_text(json.dumps(rows))
+        with patch("sys.argv", ["collect.py", "--import-reviewed", "input.json", "new"]):
+            collect.main()
+        original = collect.load_processed()
+        self.assertEqual(original[rows[0]["video_id"]]["status"], "pending_retry")
+        updated = collect.load_processed("new/processed.json")[rows[0]["video_id"]]
+        self.assertEqual((updated["status"], updated["attempts"], updated["reported"]),
+                         ("summarized", 2, True))
+        self.assertFalse({"last_error", "retry_on", "outages"} & updated.keys())
+        summaries = collect.load_summaries("new/summaries.json")
+        self.assertEqual(summaries[:-1], collect.load_summaries())
+        self.assertFalse(summaries[-1]["sent"])
+        self.assertEqual(summaries[-1]["takes"], rows[0]["takes"])
+        with self.assertRaises(FileExistsError):
+            collect.import_reviewed("input.json", "new")
+        self.api.assert_not_called()
+        self.listing.assert_not_called()
+
+    def test_caption_import_rejects_bad_batches_before_output(self):
+        rows = self.caption_batch()
+        row = rows[0]
+        for batch in ([], rows * 2, [dict(row, sent=True)], [dict(row, video_id="bad")],
+                      [dict(row, video_id=video(2)["video_id"])],
+                      [dict(row, video_id=video(3)["video_id"])],
+                      [dict(row, takes=row["takes"][:2])]):
+            Path("input.json").write_text(json.dumps(batch))
+            with self.assertRaises(ValueError):
+                collect.import_reviewed("input.json", "new")
+        for field in ({"t_seconds": True}, {"t_seconds": 0}, {"t_seconds": 600},
+                      {"text": "Point 0"}, {"text": "https://example.invalid"},
+                      {"text": "two\nlines"}, {"text": "x" * 161}):
+            takes = list(row["takes"])
+            takes[1] = dict(takes[1], **field)
+            Path("input.json").write_text(json.dumps([dict(row, takes=takes)]))
+            with self.assertRaises(ValueError):
+                collect.import_reviewed("input.json", "new")
+        self.assertFalse(Path("new").exists())
+
+    def test_waiting_links_are_escaped_and_exclude_existing_summaries(self):
+        a, b = video(1), video(2)
+        ledger = {a["video_id"]: dict(a, status="queued", title="<script>", channel="A&B"),
+                  b["video_id"]: dict(b, status="pending_retry"),
+                  "bad": dict(a, status="queued")}
+        waiting = review.waiting_videos(ledger, [b])
+        self.assertEqual(len(waiting), 1)
+        plain = review.build_plain_text([], [], self.config, waiting)
+        html = review.build_html([], [], self.config, waiting)
+        for body in (plain, html):
+            self.assertIn(review.build_link(a["video_id"]), body)
+            self.assertIn("Still waiting for summaries (1)", body)
+            self.assertNotIn("No new", body)
+        self.assertIn("&lt;script&gt;", html)
+        self.assertIn("A&amp;B", html)
+        self.assertNotIn("<script>", html)
+        with self.assertRaises(ValueError):
+            review.build_link(a["video_id"] + "\n")
+
+    def test_review_only_marks_caption_takes_after_success(self):
+        rows = self.caption_batch()
+        Path("input.json").write_text(json.dumps(rows))
+        collect.import_reviewed("input.json", "new")
+        ledger = collect.load_processed("new/processed.json")
+        ledger[video(3)["video_id"]] = dict(video(3), status="queued", channel="Channel")
+        collect.save_processed(ledger)
+        collect.save_summaries(collect.load_summaries("new/summaries.json"))
+        with patch("sys.argv", ["review.py"]), patch.object(collect, "load_config",
+                return_value=self.config), patch.object(review, "send_email") as send:
+            send.side_effect = review.smtplib.SMTPException("offline")
+            with self.assertRaises(SystemExit):
+                review.main()
+            self.assertFalse(collect.load_summaries()[-1]["sent"])
+            send.side_effect = None
+            review.main()
+            self.assertIn("Point 599", send.call_args.args[2])
+            self.assertIn("Still waiting", send.call_args.args[1])
+            self.assertTrue(collect.load_summaries()[-1]["sent"])
+            self.assertEqual(collect.load_processed(), ledger)
+            review.main()
+            self.assertNotIn("Point 599", send.call_args.args[2])
+
     def test_outage_and_recovery(self):
         a, b = video(1), video(2)
         self.api.side_effect = [error(503), error(503)]
