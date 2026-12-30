@@ -74,6 +74,29 @@ Keep the original fields, including `reported`. The two queues alternate
 priority daily and take turns within each run. A recovered summary goes
 into the normal weekly email once.
 
+### Recover from reviewed captions
+
+When Gemini cannot process a video, the weekly email includes a link under
+**Still waiting for summaries**. These links can recur while the video is
+queued. They do not consume its future summary or change its retry date.
+
+For manual recovery, check three takeaways against timestamped captions in
+the browser. The importer runs offline and does not fetch captions. From a
+fresh private instance checkout, prepare a JSON array with one object per
+waiting video. Each object has only `video_id` and `takes`. Each of the three
+takes has only `text` (distinct plain text, up to 160 characters, no links)
+and `t_seconds` (ascending integer seconds within the video).
+
+Run `python engine/collect.py --import-reviewed reviewed.json candidate`.
+This writes both JSON files to a new directory and leaves live state alone.
+Review the diff, check that the original state has not changed, then publish
+both files together under `state/` in the private instance. If collection or
+delivery changed either file, rebuild from the latest state and omit videos
+already summarized. Imported entries use the normal unsent delivery path.
+Keep reviewed inputs and state out of the public engine.
+
+### Tests and benchmark
+
 Run `python -m unittest -v` offline to exercise the collector using mock responses.
 For a private, manual comparison, `benchmark.py` requires a confirmed free-tier
 project and a same-day reservation in the budget file. Set `reserved_requests`

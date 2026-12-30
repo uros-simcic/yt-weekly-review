@@ -42,7 +42,7 @@ def build_link(video_id, t_seconds=None):
     """The only place review.py constructs a URL: always from a
     regex-validated id and an int, never from take text or any other
     model output."""
-    if not yt.VIDEO_ID_RE.match(video_id or ""):
+    if not yt.VIDEO_ID_RE.fullmatch(video_id or ""):
         raise ValueError("invalid video id: %r" % (video_id,))
     url = "https://www.youtube.com/watch?v=%s" % video_id
     if t_seconds is not None:
@@ -92,10 +92,19 @@ def build_subject():
     return "YT Weekly Review — %s" % dt.datetime.now(dt.timezone.utc).strftime("%d %b %Y")
 
 
-def build_plain_text(grouped, notes, config):
+def waiting_videos(processed, summaries):
+    """Keep waiting links informational, separate from one-time notes."""
+    done = {entry["video_id"] for entry in summaries}
+    waiting = [(vid, rec) for vid, rec in processed.items()
+               if rec.get("status") in ("queued", "pending_retry")
+               and vid not in done and yt.VIDEO_ID_RE.fullmatch(vid)]
+    return sorted(waiting, key=lambda pair: pair[1].get("published_at", ""), reverse=True)
+
+
+def build_plain_text(grouped, notes, config, waiting=()):
     lines = []
-    if not grouped:
-        lines.append("No new videos from your channels this week.")
+    if not grouped and not waiting:
+        lines.append("No new summaries are ready this week.")
         lines.append("")
     for channel_name, entries in grouped:
         for entry in entries:
@@ -104,6 +113,12 @@ def build_plain_text(grouped, notes, config):
             for take in entry["takes"]:
                 lines.append("  [%s] %s" % (fmt_timestamp(take["t_seconds"]), take["text"]))
             lines.append("")
+    if waiting:
+        lines.append("Still waiting for summaries (%d)" % len(waiting))
+        for vid, rec in waiting:
+            lines.append("%s — %s  %s" % (rec.get("channel", "YouTube"),
+                                         rec.get("title", vid), build_link(vid)))
+        lines.append("")
     if notes:
         lines.append("Also this week:")
         for _, record in notes:
@@ -112,11 +127,11 @@ def build_plain_text(grouped, notes, config):
     return "\n".join(lines).strip() + "\n"
 
 
-def build_html(grouped, notes, config):
+def build_html(grouped, notes, config, waiting=()):
     parts = ['<div style="font-family: -apple-system, Arial, sans-serif; '
              'font-size: 14px; color: #111; line-height: 1.5;">']
-    if not grouped:
-        parts.append("<p>No new videos from your channels this week.</p>")
+    if not grouped and not waiting:
+        parts.append("<p>No new summaries are ready this week.</p>")
     for channel_name, entries in grouped:
         for entry in entries:
             title_url = html.escape(build_link(entry["video_id"]))
@@ -133,6 +148,14 @@ def build_html(grouped, notes, config):
                     % (link, fmt_timestamp(take["t_seconds"]), html.escape(take["text"])))
             parts.append("<br>".join(take_html))
             parts.append("</p>")
+    if waiting:
+        parts.append("<p><strong>Still waiting for summaries (%d)</strong><br>" % len(waiting))
+        parts.append("<br>".join(
+            '%s — <a href="%s">%s</a>' % (html.escape(rec.get("channel", "YouTube")),
+                                         html.escape(build_link(vid)),
+                                         html.escape(rec.get("title", vid)))
+            for vid, rec in waiting))
+        parts.append("</p>")
     if notes:
         parts.append("<p><strong>Also this week:</strong><br>")
         parts.append("<br>".join(
@@ -174,10 +197,11 @@ def main():
 
     grouped = gather_pending(config, summaries)
     notes = gather_notes(processed)
+    waiting = waiting_videos(processed, summaries)
     video_count = sum(len(entries) for _, entries in grouped)
 
     subject = build_subject()
-    plain_text = build_plain_text(grouped, notes, config)
+    plain_text = build_plain_text(grouped, notes, config, waiting)
 
     if args.dry_run:
         print(subject)
@@ -187,7 +211,7 @@ def main():
             print("(%d note(s) would also be marked reported)" % len(notes))
         return
 
-    html_body = build_html(grouped, notes, config)
+    html_body = build_html(grouped, notes, config, waiting)
     try:
         send_email(subject, plain_text, html_body)
     except smtplib.SMTPException as exc:

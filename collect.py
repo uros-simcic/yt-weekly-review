@@ -23,6 +23,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import sys
 from itertools import zip_longest
 
@@ -410,13 +411,76 @@ def summarize_one(video_id, config):
               % (video_id, take["t_seconds"]))
 
 
+def import_reviewed(path, output):
+    """Build a new pair of state files offline. Never overwrite live state."""
+    with open(path, encoding="utf-8") as f:
+        rows = json.load(f)
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("expected a nonempty array of reviewed summaries")
+    # Missing history here could silently erase previously sent summaries.
+    if not all(os.path.isfile(p) for p in (PROCESSED_PATH, SUMMARIES_PATH)):
+        raise ValueError("both original state files are required")
+    processed = load_processed()
+    summaries = load_summaries()
+    seen = {s["video_id"] for s in summaries}
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"video_id", "takes"}:
+            raise ValueError("expected only video_id and takes")
+        vid = row["video_id"]
+        if not isinstance(vid, str) or not yt.VIDEO_ID_RE.fullmatch(vid) or vid in seen:
+            raise ValueError("invalid or duplicate video")
+        record = processed.get(vid, {})
+        if record.get("status") not in ("queued", "pending_retry"):
+            raise ValueError("video is not waiting for a summary")
+        duration = record.get("duration_seconds")
+        takes = row["takes"]
+        if (type(duration) is not int or duration <= 0
+                or not isinstance(takes, list) or len(takes) != 3):
+            raise ValueError("expected a duration and three takes")
+        last = -1
+        texts = set()
+        for take in takes:
+            if not isinstance(take, dict) or set(take) != {"t_seconds", "text"}:
+                raise ValueError("invalid take fields")
+            t, text = take["t_seconds"], take["text"]
+            if type(t) is not int or not last < t < duration:
+                raise ValueError("timestamps must increase within the video")
+            if (not isinstance(text, str) or not 1 <= len(text) <= 160
+                    or text.strip() != text or not text.isprintable()
+                    or re.search(r"://|www\.|[\w-]+\.[a-z]{2,}\b|@", text, re.I)
+                    or text.casefold() in texts):
+                raise ValueError("expected distinct plain text without links")
+            last = t
+            texts.add(text.casefold())
+        summaries.append({
+            "video_id": vid, "channel": record["channel"], "title": record["title"],
+            "duration_seconds": duration, "published_at": record["published_at"],
+            "takes": takes, "sent": False, "source": "reviewed_captions",
+        })
+        record["status"] = "summarized"
+        for key in ("retry_on", "outages", "last_error"):
+            record.pop(key, None)
+        seen.add(vid)
+    os.mkdir(output)
+    save_summaries(summaries, os.path.join(output, "summaries.json"))
+    save_processed(processed, os.path.join(output, "processed.json"))
+    print("prepared %d unsent caption summaries" % len(rows))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dry-run", action="store_true",
-                        help="list and filter only; no Gemini calls, no state writes")
-    parser.add_argument("--summarize-one", metavar="VIDEO_ID",
-                        help="summarize one video and print its takes (Phase 2 test)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true",
+                      help="list and filter only; no Gemini calls, no state writes")
+    mode.add_argument("--summarize-one", metavar="VIDEO_ID",
+                      help="summarize one video and print its takes (Phase 2 test)")
+    mode.add_argument("--import-reviewed", nargs=2, metavar=("JSON", "NEW_DIR"),
+                      help="prepare reviewed caption summaries offline in a new directory")
     args = parser.parse_args()
+
+    if args.import_reviewed:
+        import_reviewed(*args.import_reviewed)
+        return
 
     if args.summarize_one:
         try:
