@@ -25,8 +25,10 @@ import json
 import os
 import re
 import sys
+import time
 from itertools import zip_longest
 
+import captions
 import gemini_client
 import youtube_client as yt
 
@@ -176,7 +178,7 @@ def select_within_budgets(candidates, config, processed, summaries, budget):
             duration = video["duration_seconds"]
             cost = gemini_client.estimate_request_count(duration, config)
             if (len(selected) >= config["max_videos_per_run"]
-                    or not budget.fits(requests + cost, seconds + duration)):
+                    or (not budget.blocked and not budget.fits(requests + cost, seconds + duration))):
                 deferred.append(video)
                 continue
             selected.append(video)
@@ -269,6 +271,28 @@ def check_config_budgets(config):
                  "YYYY-MM-DD date (the day the app starts watching)")
 
 
+def record_failure(record, video_id, err, config, budget):
+    if isinstance(err, gemini_client.TemporaryError):
+        failures = record.get("outages", 0) + 1
+        delay = min(7, 2 ** min(failures - 1, 3))
+        retry_on = budget.day + dt.timedelta(days=delay)
+        record.update(status="pending_retry", outages=failures,
+                      retry_on=retry_on.isoformat(), last_error=str(err))
+        gh_warning("%s deferred until %s (%s)" % (video_id, retry_on, err))
+    else:
+        record["attempts"] += 1
+        attempts = record["attempts"] - record.get("recovered_attempts", 0)
+        record["status"] = "pending_retry"
+        record.pop("retry_on", None)
+        record.pop("outages", None)
+        record.pop("last_error", None)
+        if attempts >= config["max_attempts_per_video"]:
+            record["status"] = "failed_permanent"
+            record.setdefault("reported", False)
+        gh_warning("%s %s after %d attempts: %s"
+                   % (video_id, record["status"], attempts, scrub(str(err))))
+
+
 def process_selected(selected, config, processed, summaries, gemini_key, budget):
     """All selected videos are already queued, including any unstarted tail."""
     for video in selected:
@@ -276,47 +300,39 @@ def process_selected(selected, config, processed, summaries, gemini_key, budget)
         record = processed[video_id]
         duration = video["duration_seconds"]
         cost = gemini_client.estimate_request_count(duration, config)
-        if not budget.fits(cost, duration):
+        # A provider stop applies to Gemini only. Keep the rest of the
+        # selected queue eligible for local processing.
+        caption_only = budget.blocked or budget.outages >= 2
+        if not caption_only and not budget.fits(cost, duration):
             continue
+        source = "gemini"
         try:
+            if caption_only:
+                raise gemini_client.StopRun("Gemini paused")
             takes = gemini_client.summarize_video(
                 video_id, duration, config, gemini_key, budget=budget)
-        except gemini_client.BudgetExceeded:
-            break
-        except gemini_client.TemporaryError as err:
-            failures = record.get("outages", 0) + 1
-            delay = min(7, 2 ** min(failures - 1, 3))
-            retry_on = budget.day + dt.timedelta(days=delay)
-            record.update(status="pending_retry", outages=failures,
-                          retry_on=retry_on.isoformat(), last_error=str(err))
-            gh_warning("%s deferred until %s (%s)" % (video_id, retry_on, err))
-            if isinstance(err, gemini_client.StopRun):
+        except gemini_client.GeminiError as failure:
+            if time.monotonic() >= budget.deadline:
                 break
-            continue
-        except gemini_client.GeminiError as err:
-            record["attempts"] += 1
-            attempts = record["attempts"] - record.get("recovered_attempts", 0)
-            record["status"] = "pending_retry"
-            record.pop("retry_on", None)
-            record.pop("outages", None)
-            record.pop("last_error", None)
-            if attempts >= config["max_attempts_per_video"]:
-                record["status"] = "failed_permanent"
-                record.setdefault("reported", False)
-            gh_warning("%s %s after %d attempts: %s"
-                       % (video_id, record["status"], attempts, scrub(str(err))))
-            continue
+            try:
+                takes = captions.summarize(video_id, duration, budget.deadline)
+            except captions.RateLimited:
+                gh_warning("Caption requests rate limited. Remaining videos stay queued.")
+                break
+            except captions.Unavailable:
+                if not caption_only and not isinstance(failure, gemini_client.BudgetExceeded):
+                    record_failure(record, video_id, failure, config, budget)
+                continue
+            source = "youtube_captions"
+            print("Recovered %s from public captions" % video_id)
         record.update(status="summarized", attempts=record["attempts"] + 1)
         for key in ("retry_on", "outages", "last_error"):
             record.pop(key, None)
         summaries.append({
             "video_id": video_id, "channel": record["channel"], "title": video["title"],
             "duration_seconds": duration, "published_at": video["published_at"],
-            "takes": takes, "sent": False,
+            "takes": takes, "sent": False, "source": source,
         })
-        # A merge may have used its local fallback after a provider failure.
-        if budget.outages >= 2 or budget.blocked:
-            break
 
 
 def run_daily(config, yt_key, gemini_key):
