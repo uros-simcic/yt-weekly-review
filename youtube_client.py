@@ -128,6 +128,24 @@ def fetch_video_details(video_ids, api_key):
     return details
 
 
+def description_preview(description, title):
+    """Keep the first useful paragraph, excluding repeated titles and URLs."""
+    if not isinstance(description, str):
+        return ""
+    lines = []
+    for raw in description.splitlines():
+        if lines and not raw.strip():
+            break
+        line = re.sub(r"(?:https?://|www\.)\S+", "", raw, flags=re.I)
+        line = " ".join(line.split()).strip(" -:|•")
+        if line and line.casefold() != title.casefold():
+            lines.append(line)
+    preview = " · ".join(lines)
+    if len(preview) > 240:
+        preview = (preview[:239].rsplit(" ", 1)[0].rstrip() or preview[:239]) + "…"
+    return preview
+
+
 def _validate_video_item(item):
     """Validate one videos.list item into the record shape the collector
     uses; None means the item is missing required fields."""
@@ -152,6 +170,7 @@ def _validate_video_item(item):
     return {
         "video_id": video_id,
         "title": title,
+        "description_preview": description_preview(snippet.get("description"), title),
         "published_at": published_at,
         "duration_seconds": duration_seconds,
         "is_live_or_upcoming": live_state != "none" or unfinished_live,

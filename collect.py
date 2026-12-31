@@ -306,6 +306,7 @@ def process_selected(selected, config, processed, summaries, gemini_key, budget)
             gh_warning("%s %s after %d attempts: %s"
                        % (video_id, record["status"], attempts, scrub(str(err))))
             continue
+        record.pop("description_preview", None)
         record.update(status="summarized", attempts=record["attempts"] + 1)
         for key in ("retry_on", "outages", "last_error"):
             record.pop(key, None)
@@ -378,6 +379,10 @@ def run_daily(config, yt_key, gemini_key):
                     "duration_seconds": video["duration_seconds"],
                     "published_at": video["published_at"],
                 }
+            # Refresh older queue entries even when the daily budget defers them.
+            record = processed[video["video_id"]]
+            if "description_preview" in video:
+                record["description_preview"] = video["description_preview"]
         process_selected(selected, config, processed, summaries, gemini_key, budget)
     finally:
         save_processed(processed)
