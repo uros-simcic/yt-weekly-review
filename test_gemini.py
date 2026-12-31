@@ -105,6 +105,36 @@ class CollectorTest(unittest.TestCase):
                 collect.import_reviewed("input.json", "new")
         self.assertFalse(Path("new").exists())
 
+    def test_description_preview_is_bounded_and_skips_duplicate_title_and_urls(self):
+        preview = collect.yt.description_preview
+        self.assertEqual(preview("Title\n\nDemo: https://example.org\nGame: www.game.org\n\nAd", "Title"),
+                         "Demo · Game")
+        for empty in (None, {}, "", "  ", "Title", "https://example.org"):
+            self.assertEqual(preview(empty, "Title"), "")
+        text = preview("Long " * 80, "Title")
+        self.assertLessEqual(len(text), 240)
+        self.assertTrue(text.endswith("…"))
+
+    def test_description_survives_outage_then_yields_to_summary(self):
+        a, b = video(1), video(2)
+        collect.save_processed({a["video_id"]: dict(a, channel="Channel", status="queued", attempts=0)})
+        self.api.side_effect = error(503)
+        self.run_day(dict(a, description_preview="Intro <b> & text"), b)
+        self.assertEqual(collect.load_summaries(), [])
+        waiting = review.waiting_videos(collect.load_processed(), [])
+        self.assertEqual(len(waiting), 2)
+        plain = review.build_plain_text([], [], self.config, waiting)
+        html = review.build_html([], [], self.config, waiting)
+        self.assertIn("Creator description: Intro <b> & text", plain)
+        self.assertIn("Creator description: Intro &lt;b&gt; &amp; text", html)
+        self.assertEqual(html.count("Creator description:"), 1)
+        self.day += dt.timedelta(days=1)
+        self.api.side_effect = None
+        ledger = self.run_day()
+        self.assertFalse(review.waiting_videos(ledger, collect.load_summaries()))
+        self.assertNotIn("description_preview", ledger[a["video_id"]])
+        self.assertEqual(len(collect.load_summaries()), 2)
+
     def test_waiting_links_are_escaped_and_exclude_existing_summaries(self):
         a, b = video(1), video(2)
         ledger = {a["video_id"]: dict(a, status="queued", title="<script>", channel="A&B"),

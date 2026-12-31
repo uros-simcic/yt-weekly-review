@@ -18,6 +18,12 @@ Two scheduled workflows:
 - **collect** (daily) — lists new uploads per channel via the YouTube Data API, filters out Shorts, clips, and live/upcoming broadcasts using a per-channel minimum duration, then summarizes each new full episode with Gemini. Gemini reads the YouTube URL directly (audio + frames, processed server-side), so there is no video downloading and no transcript scraping — which YouTube blocks from datacenter IPs anyway.
 - **review** (Sunday) — assembles everything collected during the week into one plain-text + HTML email, grouped by channel, and sends it via Gmail SMTP.
 
+While summaries are pending, both email formats include the video title,
+watch link and up to 240 characters from the creator’s description. The daily
+collector saves this preview from the existing YouTube listing. Older queue
+entries without a preview still link to the video. A preview stays visible
+until the summary is ready and never marks it sent.
+
 ## Design notes
 
 - **Python stdlib only.** No pip installs; nothing to audit beyond this repo.
