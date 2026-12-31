@@ -115,9 +115,13 @@ def build_plain_text(grouped, notes, config, waiting=()):
             lines.append("")
     if waiting:
         lines.append("Still waiting for summaries (%d)" % len(waiting))
+        lines.append("You can watch these now. Their summaries will follow when ready.")
+        lines.append("")
         for vid, rec in waiting:
             lines.append("%s — %s  %s" % (rec.get("channel", "YouTube"),
                                          rec.get("title", vid), build_link(vid)))
+            if rec.get("description_preview"):
+                lines.append("  Creator description: " + rec["description_preview"])
         lines.append("")
     if notes:
         lines.append("Also this week:")
@@ -149,13 +153,16 @@ def build_html(grouped, notes, config, waiting=()):
             parts.append("<br>".join(take_html))
             parts.append("</p>")
     if waiting:
-        parts.append("<p><strong>Still waiting for summaries (%d)</strong><br>" % len(waiting))
-        parts.append("<br>".join(
-            '%s — <a href="%s">%s</a>' % (html.escape(rec.get("channel", "YouTube")),
-                                         html.escape(build_link(vid)),
-                                         html.escape(rec.get("title", vid)))
-            for vid, rec in waiting))
-        parts.append("</p>")
+        parts.append("<p><strong>Still waiting for summaries (%d)</strong><br>"
+                     "You can watch these now. Their summaries will follow when ready.</p>"
+                     % len(waiting))
+        for vid, rec in waiting:
+            parts.append('<p>%s — <a href="%s">%s</a>' % (
+                html.escape(rec.get("channel", "YouTube")), html.escape(build_link(vid)),
+                html.escape(rec.get("title", vid))))
+            if rec.get("description_preview"):
+                parts.append("<br>Creator description: " + html.escape(rec["description_preview"]))
+            parts.append("</p>")
     if notes:
         parts.append("<p><strong>Also this week:</strong><br>")
         parts.append("<br>".join(
