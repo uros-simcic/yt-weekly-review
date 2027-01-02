@@ -34,15 +34,23 @@ jobs:
     timeout-minutes: 15
     steps:
       # Your instance: config.json + state/
-      - uses: actions/checkout@v4
-      # The engine: code only. Tracking master means instances always run
-      # the latest engine; point `repository:` (and optionally `ref:`) at
-      # your own copy if you'd rather pin.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: uros-simcic/yt-weekly-review
+          ref: refs/heads/master
           path: engine
-      - uses: actions/setup-python@v5
+          persist-credentials: false
+      - name: Verify and log engine revision
+        run: |
+          head=$(git --git-dir=engine/.git rev-parse --verify HEAD) || exit 1
+          expected=$(git --git-dir=engine/.git rev-parse --verify refs/remotes/origin/master) || exit 1
+          if [[ ! "$head" =~ ^[0-9a-f]{40}$ || "$head" != "$expected" ]]; then
+            echo "::error::Engine checkout does not match the fetched master branch"
+            exit 1
+          fi
+          echo "Engine commit $head"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - name: Run reviewer
