@@ -12,6 +12,7 @@ import datetime as dt
 import html
 import os
 import smtplib
+import ssl
 import sys
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -187,7 +188,9 @@ def send_email(subject, plain_text, html_body):
     msg.attach(MIMEText(html_body, "html", "utf-8"))
 
     recipients = [addr.strip() for addr in mail_to.split(",") if addr.strip()]
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
+    with smtplib.SMTP_SSL(
+        "smtp.gmail.com", 465, timeout=20, context=ssl.create_default_context()
+    ) as server:
         server.login(mail_user, mail_pass)
         server.sendmail(mail_user, recipients, msg.as_string())
 
