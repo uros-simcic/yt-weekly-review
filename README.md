@@ -37,7 +37,7 @@ This repo is the **engine**: public, code only. Your **instance** is a small pri
 
 1. Create a private repo (e.g. `yt-weekly-review-run`).
 2. Copy `config.example.json` into it as `config.json` and add your channels. `channel_id` can be omitted — the collector resolves handles and prints the ID for you to paste back.
-3. Copy the files from `templates/workflows/` into the instance's `.github/workflows/`. They check out this engine at run time; point `repository:` at your own copy of the engine if you prefer to pin.
+3. Copy the files from `templates/workflows/` into the instance's `.github/workflows/`. Each run checks out this engine's `master` branch, verifies the checkout against the fetched branch and logs the commit. Merging a change releases it to subsequent runs without editing the instance. Only use an engine you trust with the job's secrets and write access. Protect the branch, restrict who can merge and review changes before merging. To roll back, revert the change through a reviewed pull request.
 4. Get keys: a Gemini API key from [Google AI Studio](https://aistudio.google.com) and a YouTube Data API v3 key from the Google Cloud console (restrict the key to that API).
 5. Add the instance's Actions secrets: `YT_API_KEY`, `GEMINI_API_KEY`, `MAIL_USERNAME`, `MAIL_APP_PASSWORD` (a Gmail app password), `MAIL_TO`.
 6. Dispatch the **collect** workflow with dry-run enabled and check the log: it lists the last week of videos per channel, each with a verdict — summarize, defer, or skip (with the reason).

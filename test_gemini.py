@@ -5,6 +5,7 @@ import datetime as dt
 import io
 import json
 import os
+import ssl
 from pathlib import Path
 import tempfile
 import unittest
@@ -153,6 +154,21 @@ class CollectorTest(unittest.TestCase):
         self.assertNotIn("<script>", html)
         with self.assertRaises(ValueError):
             review.build_link(a["video_id"] + "\n")
+
+    def test_review_verifies_gmail_before_login(self):
+        env = {"MAIL_USERNAME": "test@example.invalid", "MAIL_APP_PASSWORD": "fake",
+               "MAIL_TO": "recipient@example.invalid"}
+        with patch.dict(os.environ, env), patch.object(review.smtplib, "SMTP_SSL") as connect:
+            connect.side_effect = ssl.SSLCertVerificationError("untrusted")
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                review.send_email("subject", "plain", "<p>html</p>")
+            connect.assert_called_once()
+            self.assertEqual(connect.call_args.args, ("smtp.gmail.com", 465))
+            self.assertEqual(connect.call_args.kwargs["timeout"], 20)
+            context = connect.call_args.kwargs["context"]
+            self.assertTrue(context.check_hostname)
+            self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+            connect.return_value.__enter__.return_value.login.assert_not_called()
 
     def test_review_only_marks_caption_takes_after_success(self):
         rows = self.caption_batch()
